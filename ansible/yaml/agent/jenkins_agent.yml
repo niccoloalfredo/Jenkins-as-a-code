@@ -1,0 +1,199 @@
+- name: Crea un Agente Jenkins con REST API
+  hosts: jenkins
+  become: true
+  vars:
+    jenkins_master_url: "http://192.168.56.10:8080"
+    jenkins_admin_user: "admin"
+    jenkins_admin_password: "password"
+    new_token_name: "ansible-token"
+    agent_name: "agent"
+    agent_description: "Agent created by Ansible"
+    agent_executors: 1
+    agent_remote_fs: "/home/jenkins/agent"
+    agent_label: "linux docker"
+    agent_host_path: "/opt/jenkins-agent"
+    docker_network_name: jenkins-net
+    jenkins_master_ip: 172.25.0.10    # IP statico del container Jenkins Master
+    jenkins_agent_ip: 172.25.0.11     # IP statico del container Jenkins Agent
+  tasks:
+    - name: Ottieni il crumb e i cookie di sessione
+      ansible.builtin.uri:
+        url: "{{ jenkins_master_url }}/crumbIssuer/api/json"
+        method: GET
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+        status_code: 200
+      register: jenkins_crumb
+
+    - name: Debug crumb response
+      ansible.builtin.debug:
+        var: jenkins_crumb.json.crumb
+
+    - name: Imposta la variabile del cookie di sessione
+      ansible.builtin.set_fact:
+        jenkins_session_cookie: "{{ jenkins_crumb.set_cookie.split(';')[0] }}"
+      when: jenkins_crumb.set_cookie is defined
+
+    - name: Genera un nuovo token API
+      ansible.builtin.uri:
+        url: "{{ jenkins_master_url }}/me/descriptorByName/jenkins.security.ApiTokenProperty/generateNewToken"
+        method: POST
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: true
+        headers:
+          Content-Type: "application/x-www-form-urlencoded"
+          Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+          Cookie: "{{ jenkins_session_cookie }}"
+        body: "newTokenName={{ new_token_name }}"
+        return_content: true
+        status_code: 200
+      register: jenkins_api_token
+
+    - name: Debug API token response
+      ansible.builtin.debug:
+        var: jenkins_api_token.json.data.tokenValue
+
+    - name: Crea agent Jenkins tramite script Groovy
+      ansible.builtin.uri:
+        url: "{{ jenkins_master_url }}/scriptText"
+        method: POST
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: yes
+        headers:
+          Content-Type: "application/x-www-form-urlencoded"
+          Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+          Cookie: "{{ jenkins_session_cookie }}"
+        body: "script={{ lookup('template', 'jenkins_agent_create.groovy.j2') }}"
+        status_code: 200
+      register: create_agent_response
+
+    - name: Debug risposta creazione agente
+      ansible.builtin.debug:
+        var: create_agent_response
+
+    - name: Estrai il secret dell'agent Jenkins
+      ansible.builtin.uri:
+        url: "{{ jenkins_master_url }}/scriptText"
+        method: POST
+        user: "{{ jenkins_admin_user }}"
+        password: "{{ jenkins_admin_password }}"
+        force_basic_auth: yes
+        headers:
+          Content-Type: "application/x-www-form-urlencoded"
+          Jenkins-Crumb: "{{ jenkins_crumb.json.crumb }}"
+          Cookie: "{{ jenkins_session_cookie }}"
+        body: "script=println jenkins.model.Jenkins.getInstance().getComputer('{{ agent_name }}').getJnlpMac()"
+        return_content: yes  # Assicurati che sia esplicitamente impostato
+        status_code: 200
+      register: agent_secret_response
+
+    - name: Debug secret dell'agent
+      ansible.builtin.debug:
+        var: agent_secret_response.content
+
+    - name: Imposta il secret come variabile
+      ansible.builtin.set_fact:
+        agent_secret: "{{ agent_secret_response.content | trim }}"
+
+    - name: Crea la working directory dell'agente Jenkins sull'host
+      file:
+        path: "{{ agent_host_path }}"
+        state: directory
+        owner: 1000
+        group: 1000
+        mode: '0755'
+        recurse: yes
+
+    - name: Assicurati che i permessi del socket Docker siano corretti
+      ansible.builtin.file:
+        path: /var/run/docker.sock
+        owner: root
+        group: docker
+        mode: '0660'
+
+    - name: Ottieni GID del gruppo docker dall'host
+      ansible.builtin.command: getent group docker
+      register: host_docker_group
+      changed_when: false
+
+    - name: Imposta GID docker dell'host
+      ansible.builtin.set_fact:
+        host_docker_gid: "{{ host_docker_group.stdout.split(':')[2] }}"
+
+    - name: Verifica se l'immagine jenkins-agent-with-docker esiste già
+      community.docker.docker_image_info:
+        name: jenkins-agent-with-docker:latest
+      register: agent_image_info
+
+    - name: Debug stato immagine
+      ansible.builtin.debug:
+        msg: "Immagine jenkins-agent-with-docker:latest {{ 'esiste già' if agent_image_info.images else 'non trovata, verrà creata' }}"
+
+    - name: Prepara immagine personalizzata se non esiste
+      when: not agent_image_info.images
+      block:
+        - name: Crea directory per Dockerfile
+          ansible.builtin.file:
+            path: /tmp/jenkins-agent-docker
+            state: directory
+
+        - name: Crea Dockerfile con GID corretto
+          ansible.builtin.template:
+            src: jenkins-agent.Dockerfile.j2
+            dest: /tmp/jenkins-agent-docker/Dockerfile
+
+        - name: Build immagine personalizzata
+          community.docker.docker_image:
+            build:
+              path: /tmp/jenkins-agent-docker
+              args:
+                DOCKER_GID: "{{ host_docker_gid }}"
+            name: jenkins-agent-with-docker
+            tag: latest
+            source: build
+
+    - name: Crea il container Jenkins Agent
+      community.docker.docker_container:
+        name: jenkins-agent
+        image: jenkins-agent-with-docker:latest
+        networks:
+          - name: "{{ docker_network_name }}"
+            ipv4_address: "{{ jenkins_agent_ip }}"
+        env:
+          JENKINS_URL: "{{ jenkins_master_url }}"
+          JENKINS_SECRET: "{{ agent_secret }}"
+          JENKINS_AGENT_NAME: "{{ agent_name }}"
+          JENKINS_AGENT_WORKDIR: "{{ agent_remote_fs }}"
+        volumes:
+          - "/var/run/docker.sock:/var/run/docker.sock"
+          - "{{ agent_host_path }}:{{ agent_remote_fs }}"
+        state: started
+        restart_policy: always
+
+    - name: Testa Docker nell'agent
+      ansible.builtin.command:
+        cmd: docker exec jenkins-agent docker --version
+      register: docker_version
+      failed_when: false
+
+    - name: Mostra risultato test Docker
+      ansible.builtin.debug:
+        msg: "{{ 'Docker OK: ' + docker_version.stdout if docker_version.rc == 0 else 'Docker non disponibile' }}"
+
+    - name: Verifica che il master Jenkins sia nella rete corretta
+      community.docker.docker_container:
+        name: jenkins-master
+        networks:
+          - name: "{{ docker_network_name }}"
+            ipv4_address: "{{ jenkins_master_ip }}"
+        networks_cli_compatible: false
+        comparisons:
+          networks: allow_more_present
+
+    - name: Debug stato dell'agent
+      ansible.builtin.debug:
+        msg: "Agent {{ agent_name }} is {{ 'online' if not agent_status.json.offline else 'offline' }}"
